@@ -27,6 +27,7 @@ import type { SidebarIssuesRequest } from "../issues/sidebar-list";
 import { refreshIssueUnread } from "../issues/unread";
 import { refreshSubscribedIssues, subscribedIssueKeys } from "../issues/subscribed";
 import { projectKeys } from "../projects/queries";
+import { projectResourceKeys } from "../projects/resource-queries";
 import { pinKeys } from "../pins/queries";
 import { autopilotKeys } from "../autopilots/queries";
 import { runtimeKeys } from "../runtimes/queries";
@@ -42,6 +43,7 @@ import {
   agentActivityKeys,
   agentRunCountsKeys,
   agentTasksKeys,
+  taskUsageKeys,
 } from "../agents/queries";
 import { githubKeys } from "../github/queries";
 import { useGitHubConnectionStore } from "../github/connection-store";
@@ -69,6 +71,7 @@ import {
   invalidateUpdatedAtSortedIssueLists,
 } from "../issues/cache-coordinator";
 import { refreshIssueQueries } from "../issues/projection-refresh";
+import { issueSystemWakeupsOptions, issueWakeupsOptions } from "../issues/wakeups";
 import {
   discardCoalescedRefreshes,
   markForCoalescedRefresh,
@@ -1213,6 +1216,21 @@ export function useRealtimeSync(
       );
     };
 
+    // An issue's wakeup lists poll slowly (issues/wakeups.ts); these keep an
+    // open issue's lists current. Only mounted queries refetch.
+    const refreshSystemWakeups = (wsId: string, issueId: string | null | undefined) => {
+      if (!issueId) return;
+      debouncedRefresh(`issue-system-wakeups:${issueId}`, () => {
+        qc.invalidateQueries({ queryKey: issueSystemWakeupsOptions(wsId, issueId).queryKey });
+      });
+    };
+    const refreshIssueWakeups = (wsId: string, issueId: string) => {
+      debouncedRefresh(`issue-wakeups:${issueId}`, () => {
+        qc.invalidateQueries({ queryKey: issueWakeupsOptions(wsId, issueId).queryKey });
+      });
+      refreshSystemWakeups(wsId, issueId);
+    };
+
     // Event types handled by specific handlers below -- skip generic refresh
     const specificEvents = new Set([
       "workspace:updated",
@@ -1277,6 +1295,8 @@ export function useRealtimeSync(
                 qc.invalidateQueries({ queryKey: ["issue-wakeup-summaries", wsId] });
               }
             });
+            // A rule shows how the run it started ended (last_task_status).
+            if (wsId) refreshIssueWakeups(wsId, issueId);
           }
         }
       }
@@ -1290,6 +1310,12 @@ export function useRealtimeSync(
         if (wsId) debouncedRefresh("task-usage", () => {
           qc.invalidateQueries({ queryKey: agentTasksKeys.all(wsId) });
         });
+        // The transcript dialog fetches usage per run; the key is per task, so
+        // only a dialog open on this run refetches.
+        const taskId = (msg.payload as { task_id?: unknown } | undefined)?.task_id;
+        if (wsId && typeof taskId === "string" && taskId) {
+          qc.invalidateQueries({ queryKey: taskUsageKeys.detail(wsId, taskId) });
+        }
         return;
       }
       if (prefix === "agent" || (prefix === "task" && msg.type !== "task:progress")) {
@@ -1313,6 +1339,20 @@ export function useRealtimeSync(
     // No self-event filtering: actor_id identifies the USER, not the TAB.
     // Filtering by actor_id would block other tabs of the same user.
     // Instead, both mutations and WS handlers use dedup checks to be idempotent.
+
+    // Resource changes made by another client (CLI, another tab, another
+    // member) only reach an open project through these events; the local
+    // mutations refresh their own client via onSettled.
+    const refreshProjectResources = (payload: unknown) => {
+      const wsId = getCurrentWsId();
+      const projectId = (payload as { project_id?: unknown } | null)?.project_id;
+      if (wsId && typeof projectId === "string" && projectId) {
+        markForCoalescedRefresh(qc, wsId, [{ queryKey: projectResourceKeys.list(wsId, projectId) }]);
+      }
+    };
+    const unsubProjectResourceEvents = (
+      ["project_resource:created", "project_resource:updated", "project_resource:deleted"] as const
+    ).map((type) => ws.on(type, refreshProjectResources));
 
     const unsubGitHubInstallationCreated = ws.on("github_installation:created", (payload) => {
       useGitHubConnectionStore.getState().complete(payload);
@@ -1344,6 +1384,13 @@ export function useRealtimeSync(
       }
       const wsId = getCurrentWsId();
       if (wsId) {
+        // The sub-issue rule counts the parent's open sub-issues and names its
+        // assignee; neither change writes wakeup activity.
+        if (payload.status_changed || payload.stage_changed || payload.parent_changed) {
+          refreshSystemWakeups(wsId, issue.parent_issue_id);
+          if (payload.parent_changed) refreshSystemWakeups(wsId, payload.prev_parent_issue_id);
+        }
+        if (payload.status_changed || payload.assignee_changed) refreshSystemWakeups(wsId, issue.id);
         onIssueUpdated(qc, wsId, issue, {
           assigneeChanged: payload.assignee_changed,
           statusChanged: payload.status_changed,
@@ -1368,6 +1415,7 @@ export function useRealtimeSync(
       const wsId = getCurrentWsId();
       if (wsId) {
         onIssueCreated(qc, wsId, issue);
+        refreshSystemWakeups(wsId, issue.parent_issue_id);
         // A new issue created waiting on others shows up under their `blocking`.
         if ((issue.parent_issue_id && issue.stage != null) || issue.blocked_by?.some((b) => b.via === "manual")) refreshIssueQueries(qc, wsId);
       }
@@ -1600,6 +1648,7 @@ export function useRealtimeSync(
           debouncedRefresh(`issue-wakeup-summaries:${wsId}`, () => {
             qc.invalidateQueries({ queryKey: ["issue-wakeup-summaries", wsId] });
           });
+          if (issue_id) refreshIssueWakeups(wsId, issue_id);
         }
       }
     });
@@ -2213,6 +2262,7 @@ export function useRealtimeSync(
       releaseSyncTarget();
       unsubAny();
       unsubChatWakeupChanged();
+      for (const unsub of unsubProjectResourceEvents) unsub();
       unsubGitHubInstallationCreated();
       unsubIssueUpdated();
       unsubIssueCreated();
