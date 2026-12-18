@@ -23,10 +23,9 @@ import (
 	"github.com/multica-ai/multica/server/internal/agentsecret"
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/connectedapps"
 	"github.com/multica-ai/multica/server/internal/daemonws"
 	"github.com/multica-ai/multica/server/internal/dbreader"
-	"github.com/multica-ai/multica/server/internal/featureflags"
-	"github.com/multica-ai/multica/server/internal/connectedapps"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/integrations/lark"
 	"github.com/multica-ai/multica/server/internal/integrations/slack"
@@ -429,8 +428,8 @@ type DaemonRegisterRequest struct {
 	// may have registered under before switching to a persistent UUID. The
 	// handler merges any matching runtime rows into the new row so agents
 	// and tasks keep working without manual intervention.
-	LegacyDaemonIDs []string `json:"legacy_daemon_ids"`
-	DeviceName      string   `json:"device_name"`
+	LegacyDaemonIDs []string                          `json:"legacy_daemon_ids"`
+	DeviceName      string                            `json:"device_name"`
 	CLIVersion      string                            `json:"cli_version"` // multica CLI version
 	LaunchedBy      string                            `json:"launched_by"` // "desktop" when spawned by the Electron app
 	CLITools        map[string]protocol.CLIToolStatus `json:"cli_tools,omitempty"`
@@ -1747,7 +1746,8 @@ func (h *Handler) daemonHeartbeatSingle(w http.ResponseWriter, r *http.Request, 
 	authMs = time.Since(start).Milliseconds()
 
 	updateStart := time.Now()
-	redisRound := h.runHeartbeatRedisRound(r.Context(), uuidToString(rt.ID), runtimeID)
+	beat := newRestartBeat(restartKey(rt), req.RestartInstance)
+	redisRound := h.runHeartbeatRedisRound(r.Context(), uuidToString(rt.ID), runtimeID, beat)
 	if err := h.recordHeartbeat(r.Context(), rt, redisRound); err != nil {
 		updateMs = time.Since(updateStart).Milliseconds()
 		outcome = "error_update"
@@ -1757,6 +1757,9 @@ func (h *Handler) daemonHeartbeatSingle(w http.ResponseWriter, r *http.Request, 
 	updateMs = time.Since(updateStart).Milliseconds()
 
 	ack, m, err := h.processHeartbeat(r.Context(), runtimeID, req.DaemonHeartbeatRequestPayload, redisRound)
+	if err == nil && ack != nil {
+		ack.PendingRestart = h.Restarts.heartbeat(r.Context(), beat, uuidToString(rt.ID), redisRound)
+	}
 	probeModelMs = m.ProbeModelMs
 	popModelMs = m.PopModelMs
 	probeSkillsMs = m.ProbeSkillsMs
@@ -1777,6 +1780,9 @@ func (h *Handler) daemonHeartbeatSingle(w http.ResponseWriter, r *http.Request, 
 	// in the WS path and would be redundant noise on the HTTP path where the
 	// caller already knows which runtime it asked about.
 	resp := map[string]any{"status": ack.Status}
+	if ack.PendingRestart != nil {
+		resp["pending_restart"] = ack.PendingRestart
+	}
 	if ack.PendingUpdate != nil {
 		resp["pending_update"] = ack.PendingUpdate
 	}
@@ -1883,7 +1889,11 @@ func (h *Handler) daemonHeartbeatBatch(w http.ResponseWriter, r *http.Request, r
 	}
 
 	redisStart := time.Now()
-	rounds := h.runHeartbeatRedisRounds(ctx, authorizedIDs)
+	beats := make([]restartBeat, len(authorizedIDs))
+	for i, id := range authorizedIDs {
+		beats[i] = newRestartBeat(restartKey(runtimes[id]), req.RestartInstance)
+	}
+	rounds := h.runHeartbeatRedisRounds(ctx, authorizedIDs, beats...)
 	redisMs := time.Since(redisStart).Milliseconds()
 	payload := protocol.DaemonHeartbeatRequestPayload{
 		SupportsBatchImport:  req.SupportsBatchImport,
@@ -1905,6 +1915,7 @@ func (h *Handler) daemonHeartbeatBatch(w http.ResponseWriter, r *http.Request, r
 		if err != nil || ack == nil {
 			continue
 		}
+		ack.PendingRestart = h.Restarts.heartbeat(ctx, beats[j], entry.canonicalID, round)
 		ack.RuntimeID = entry.sentID
 		// Capabilities describe the WebSocket connection; the single HTTP
 		// form never sent them either.
@@ -1966,7 +1977,8 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 	// One pipelined Redis round trip covers the liveness write and every
 	// pending-work probe. It runs only after the membership check above so a
 	// revoked principal's runtime is never refreshed.
-	redisRound := h.runHeartbeatRedisRound(ctx, runtimeID, runtimeID)
+	beat := newRestartBeat(lease.MachineKey, req.RestartInstance)
+	redisRound := h.runHeartbeatRedisRound(ctx, runtimeID, runtimeID, beat)
 	if err := h.recordHeartbeatLease(ctx, runtimeID, lease, redisRound); err != nil {
 		if isNotFound(err) {
 			if h.DaemonRuntimeGone != nil {
@@ -1978,6 +1990,9 @@ func (h *Handler) HandleDaemonWSHeartbeat(ctx context.Context, identity daemonws
 		return nil, err
 	}
 	ack, _, err := h.processHeartbeat(ctx, runtimeID, req, redisRound)
+	if err == nil && ack != nil {
+		ack.PendingRestart = h.Restarts.heartbeat(ctx, beat, runtimeID, redisRound)
+	}
 	return ack, err
 }
 
@@ -2684,6 +2699,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]AgentTaskResponse, 0, len(claimed))
 	awaitingReclaim := make(map[string]bool)
+	claimReq := withFirstTurnIssueBudget(r)
 	for i := range claimed {
 		if r.Context().Err() != nil {
 			break
@@ -2705,7 +2721,7 @@ func (h *Handler) ClaimTasksByRuntime(w http.ResponseWriter, r *http.Request) {
 		if handled, _ := h.repairStaleCommentPlanIfNeeded(r.Context(), &task, rtWorkspaceID); handled {
 			continue
 		}
-		resp, deliveredCommentIDs, issueSnapshot, _, _, failure := h.buildClaimedTaskResponse(r, &task, rt, uuidToString(task.RuntimeID), rtWorkspaceID)
+		resp, deliveredCommentIDs, issueSnapshot, _, _, failure := h.buildClaimedTaskResponse(claimReq, &task, rt, uuidToString(task.RuntimeID), rtWorkspaceID)
 		if failure != nil {
 			// Builder rejected this task (workspace isolation / chat-input);
 			// it has already settled the task where the failure requires it.
@@ -3038,7 +3054,11 @@ func (h *Handler) finalizeClaimDelivery(
 		return nil
 	}
 
-	receipt, err = h.TaskService.FinalizeTaskClaim(ctx, *task, token, deliveredCommentIDs, recordCommentReceipt, authorize, issueSnapshot, daemonTokens...)
+	commentReceipt := service.CommentDeliveryReceipt{IDs: deliveredCommentIDs}
+	if response != nil {
+		commentReceipt.Revisions = response.deliveredCommentRevisions
+	}
+	receipt, err = h.TaskService.FinalizeTaskClaim(ctx, *task, token, commentReceipt, recordCommentReceipt, authorize, issueSnapshot, daemonTokens...)
 	if err == nil {
 		return receipt, nil, nil
 	}
@@ -3499,7 +3519,9 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	// Docs are always on now; installed daemons still leave the doc lines out
 	// of the brief unless the claim says so.
 	resp.DocsEnabled = true
-	resp.AgentQuestionsEnabled = featureflags.AgentQuestionsEnabled(r.Context(), h.FeatureFlags)
+	// Agent questions are always on too; the field stays because installed
+	// daemons teach `multica issue question ask` only when the claim says so.
+	resp.AgentQuestionsEnabled = true
 	// Agent-trigger plugin hooks, as tools. A failure here degrades to no
 	// tools rather than failing the claim: a plugin that cannot be listed must
 	// not stop an agent from working on the issue.
@@ -4033,6 +4055,10 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		// coverage for this claim. The trigger snapshot CAS below also rejects a
 		// concurrent edit/delete that changes the FK after this read.
 		deliveredCommentIDs = commentDataIDs(deliveredComments)
+		resp.deliveredCommentRevisions = make(map[string]int64, len(deliveredComments))
+		for _, comment := range deliveredComments {
+			resp.deliveredCommentRevisions[comment.ID] = comment.source.Revision
+		}
 		// taskToResponse exposes the enqueue plan to UI task-list callers. A
 		// daemon claim must instead advertise only the structured ids actually
 		// present in this payload, especially when the delivery budget truncates.
@@ -4083,6 +4109,9 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				WorkspaceID: runtime.WorkspaceID,
 			}); err == nil && !comment.DeletedAt.Valid {
 				loadedTrigger = &comment
+				if _, delivered := resp.deliveredCommentRevisions[uuidToString(comment.ID)]; delivered {
+					resp.deliveredCommentRevisions[uuidToString(comment.ID)] = comment.Revision
+				}
 				resp.TriggerCommentContent = comment.Content
 				resp.TriggerThreadID = uuidToString(comment.ID)
 				if comment.ParentID.Valid {
@@ -4340,6 +4369,23 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 						resp.NewCommentCount = int(cnt)
 						resp.NewCommentsSince = resumeAnchor.StartedAt.Time.UTC().Format(time.RFC3339)
 					}
+				}
+			}
+		}
+
+		// A cold start on an issue nobody has commented on gets the issue
+		// record with the claim, in place of its opening reads (MUL-11514).
+		// Decided after the resume source, since only a run that resumes
+		// nothing opens with those reads.
+		if claimNeedsFirstTurnIssue(r, task, &resp) {
+			var handed db.Issue
+			resp.FirstTurnIssue, handed = h.firstTurnIssue(r, task, issue)
+			// The record may carry a description flushed from the live
+			// session after the snapshot above was taken; the snapshot must
+			// describe what this run was handed.
+			if len(resp.FirstTurnIssue) > 0 {
+				if encoded, err := json.Marshal(buildIssueStateSnapshot(handed)); err == nil {
+					issueSnapshot = encoded
 				}
 			}
 		}
@@ -4931,7 +4977,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 	} else {
 		parked := make([]string, 0, 2)
 		for _, entry := range entries {
-			if entry.ParksAgent && entry.Category != issuestatus.CategoryDone && entry.Category != issuestatus.CategoryClosed {
+			if issuestatus.ParksAgent(entry) && entry.Category != issuestatus.CategoryDone && entry.Category != issuestatus.CategoryClosed {
 				parked = append(parked, entry.Key)
 			}
 			if entry.IsSystem {
@@ -4947,7 +4993,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				Name:        entry.Name,
 				Category:    issuestatus.WireCategory(entry.Key, entry.Category),
 				Description: entry.Description,
-				ParksAgent:  entry.ParksAgent && entry.Category != issuestatus.CategoryDone && entry.Category != issuestatus.CategoryClosed,
+				ParksAgent:  issuestatus.ParksAgent(entry) && entry.Category != issuestatus.CategoryDone && entry.Category != issuestatus.CategoryClosed,
 			})
 		}
 		resp.ParkedStatusKeys = &parked
@@ -5162,7 +5208,7 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 	outcome = "claimed"
 	buildStart = time.Now()
 
-	resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure := h.buildClaimedTaskResponse(r, task, runtime, runtimeID, runtimeWorkspaceID)
+	resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, failure := h.buildClaimedTaskResponse(withFirstTurnIssueBudget(r), task, runtime, runtimeID, runtimeWorkspaceID)
 	if failure != nil {
 		outcome = failure.outcome
 		if failure.settled {
@@ -6079,33 +6125,15 @@ func (h *Handler) reconcileCommentsOnCompletion(ctx context.Context, task *db.Ag
 		if len(scoped) == 0 {
 			continue
 		}
-		// The first qualifying comment enqueues the follow-up task; later ones
-		// find it AlreadyPending and merge in, so all undelivered comments end
-		// up covered by a single bounded run.
-		//
-		// A BLOCKED replay must not be discarded (#5914, Elon round 8): the slot
-		// can be held by a task that will never see this comment (it predates that
-		// task and is not in its planned ids), so dropping the failure here is
-		// exactly how a promised follow-up is lost. Hand the obligation to that
-		// blocker instead, keeping it alive until some run provably covers it.
-		res := h.enqueueCommentAgentTriggers(ctx, issue, c.ID, scoped)[agentID]
+		// Same-head queued input can coalesce into one follow-up. A blocker at
+		// another head cannot accept it, so retain an independent obligation
+		// until a later run delivers it or the input is withdrawn.
+		res := h.enqueueCommentAgentTriggers(ctx, issue, commentDeliverySource{Comment: c, ActorType: actorType, ActorID: actorID, OriginatorUserID: originatorUserID}, scoped)[agentID]
 		handled := res.status != DispatchBlocked
-		if res.status == DispatchBlocked {
-			headSha := h.TaskService.ResolveIssueReviewSHAParam(ctx, task.IssueID)
-			if h.propagateUncoveredCommentObligation(ctx, issue, scoped[0], c.ID, headSha) {
-				handled = true
-				slog.Info("reconcile comments on completion: replay blocked, obligation handed to the active task",
-					"issue_id", uuidToString(task.IssueID), "agent_id", agentID, "comment_id", uuidToString(c.ID))
-			} else {
-				// The slot is held by a DIFFERENT-head queued task: it can neither
-				// cover this comment nor accept it (merging would let an old-head
-				// run consume a new-head request — TEN-356). Today's schema has no
-				// safe place to park the obligation, so surface it loudly rather
-				// than let it disappear quietly.
-				slog.Error("reconcile comments on completion: replay blocked and obligation could not be handed off; comment needs a durable obligation record",
-					"issue_id", uuidToString(task.IssueID), "agent_id", agentID, "comment_id", uuidToString(c.ID),
-					"reason", res.reason)
-			}
+		if !handled {
+			slog.Error("reconcile comments on completion: could not retain input",
+				"issue_id", uuidToString(task.IssueID), "agent_id", agentID,
+				"comment_id", uuidToString(c.ID), "reason", res.reason)
 		}
 		// The replayed agent steer is now an ordinary input of the follow-up;
 		// its failed receipt would otherwise invite a member to resend it.

@@ -50,6 +50,9 @@ import { Sheet, SheetContent } from "@multica/ui/components/ui/sheet";
 import { useIsMobile } from "@multica/ui/hooks/use-mobile";
 import { StorageLimitNotice } from "../../billing/storage-limit-notice";
 import { useDocCollab, type DocCollaborator } from "../../docs/components/use-doc-collab";
+import { composerFocusFor } from "./composer-focus";
+import { ImageReplyContext, ReplyComposer, useImageReply } from "../../editor/image-reply";
+import { usePreviewDock } from "../../editor/preview-dock";
 import { ContentEditor, ReadonlyContent, type ContentEditorRef, TitleEditor, type TitleEditorRef, useFileDropZone, FileDropOverlay, useLazyEditor, useEditorUpload, PreviewSequenceProvider, collectPreviewSequence, ImageThumbnailsProvider } from "../../editor";
 import type { ImageSequenceBlock } from "@multica/core/attachments/image-sequence";
 import { FileUploadButton } from "@multica/ui/components/common/file-upload-button";
@@ -135,7 +138,7 @@ import { useCommentAnnotations } from "./use-comment-annotations";
 import { CurrentIssueRenderContextProvider } from "../current-issue-render-context";
 import { ResolvedThreadBar } from "./resolved-thread-bar";
 import { PinnedComments } from "./pinned-comments";
-import { ThreadMinimap, type ThreadMinimapThread } from "./thread-minimap";
+import { ThreadMinimap, ThreadOutlineButton, type ThreadMinimapThread } from "./thread-minimap";
 import { collectThreadParticipants, deriveThreadResolution } from "./thread-utils";
 import { IssueAgentHeaderChip } from "./issue-agent-header-chip";
 import { IssuePresenceHeaderChip } from "./issue-presence-header-chip";
@@ -1304,7 +1307,10 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
       setMobileSidebarOpen(false);
     }
   }, [isMobile]);
-  const sidebarOpen = isMobile ? mobileSidebarOpen : desktopSidebarOpen;
+  const imageReply = useImageReply();
+  const dock = usePreviewDock(desktopSidebarOpen, { compact: isMobile });
+  const previewing = !isPeek && !isMobile && dock.active;
+  const sidebarOpen = isMobile ? mobileSidebarOpen : previewing ? !dock.collapsed : desktopSidebarOpen;
   const [propertiesOpen, setPropertiesOpen] = useState(true);
   const [parentIssueOpen, setParentIssueOpen] = useState(true);
   // An empty section the reader picked from the add row, shown until its form closes.
@@ -1343,6 +1349,49 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   // Read once when the container attaches, for the timeline's row height
   // estimates; 0 while it is not laid out (a hidden desktop tab).
   const [scrollContainerWidth, setScrollContainerWidth] = useState(0);
+  // Matches `@xl` (36rem) on the scroll container (`@container`) using the exact
+  // fractional content-box inline size — never rounded integer `clientWidth` —
+  // so sub-pixel widths like 575.64px stay consistent with CSS container queries
+  // and never mount the right-edge rail while the column is still in its narrow
+  // gutter tier. Unmeasured (`0`, e.g. SSR/jsdom) stays false until measured.
+  const [isNarrowDesktopPane, setIsNarrowDesktopPane] = useState(false);
+  useLayoutEffect(() => {
+    if (isMobile || isPeek || !scrollContainerEl) {
+      setIsNarrowDesktopPane(false);
+      return;
+    }
+    const readContentInlineWidth = (entry?: ResizeObserverEntry): number => {
+      const boxInline = entry?.contentBoxSize?.[0]?.inlineSize;
+      if (typeof boxInline === "number" && boxInline > 0) return boxInline;
+      const rectWidth = entry?.contentRect?.width;
+      if (typeof rectWidth === "number" && rectWidth > 0) return rectWidth;
+      const rect = scrollContainerEl.getBoundingClientRect();
+      if (rect.width > 0) {
+        const cs = getComputedStyle(scrollContainerEl);
+        const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+        const scrollbarX = Math.max(
+          0,
+          scrollContainerEl.offsetWidth - scrollContainerEl.clientWidth - Math.round(borderX),
+        );
+        return Math.max(0, rect.width - borderX - scrollbarX);
+      }
+      return scrollContainerEl.clientWidth;
+    };
+    const measure = (entries?: ResizeObserverEntry[]) => {
+      const width = readContentInlineWidth(entries?.[0]);
+      if (width === 0) {
+        setIsNarrowDesktopPane(false);
+        return;
+      }
+      const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      setIsNarrowDesktopPane(width < 36 * rootFontSize);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => measure(entries));
+    ro.observe(scrollContainerEl);
+    return () => ro.disconnect();
+  }, [isMobile, isPeek, scrollContainerEl]);
   // Bottom comment composer. Measured when scrolling a freshly posted comment
   // into view so its bottom lands above the composer rather than behind it.
   const composerRef = useRef<HTMLDivElement | null>(null);
@@ -3224,7 +3273,12 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     setAutoOpenCustomProp(null);
   }, [autoOpenCustomProp]);
 
+  const toggleDock = dock.toggle;
   const handleToggleSidebar = useCallback(() => {
+    if (previewing) {
+      toggleDock();
+      return;
+    }
     if (isMobile) {
       setMobileSidebarOpen((open) => !open);
       return;
@@ -3238,7 +3292,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
       if (nextOpen) panel.expand();
       else panel.collapse();
     });
-  }, [beginDesktopSidebarToggle, isMobile, sidebarRef]);
+  }, [beginDesktopSidebarToggle, isMobile, sidebarRef, previewing, toggleDock]);
 
   useRightSidebarShortcut(rightSidebarShortcutTargetRef, handleToggleSidebar);
 
@@ -3896,8 +3950,30 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
     />
   ) : null;
 
-  const showHeaderIssueActions = !inbox && !guest && !isPeek && !isMobile && !sidebarOpen;
+  const showHeaderIssueActions = !inbox && !guest && !isPeek && !isMobile && (previewing || !sidebarOpen);
   const showInboxInlineMeta = !!inbox && !guest && !isPeek && !isMobile && !sidebarOpen;
+  const showDesktopOutline = !isMobile && !isPeek && !landingChromeHeld;
+  const minimapDescription = {
+    targetId: descriptionSectionId,
+    title: issue.title,
+    onJump: () => {
+      jumpToLatest.cancel();
+      if (scrollContainerEl) scrollContainerEl.scrollTop = 0;
+    },
+  };
+  const minimapSubIssues = childIssues.length > 0 ? {
+    targetId: subIssuesSectionId,
+    done: doneChildCount,
+    total: childIssues.length,
+    onJump: () => {
+      jumpToLatest.cancel();
+      jumpToSubIssues();
+    },
+  } : undefined;
+  const handleMinimapJump = (commentId: string) => {
+    jumpToLatest.cancel();
+    jumpToMinimapTarget(commentId);
+  };
 
   const detailContent = (
     <CurrentIssueRenderContextProvider value={currentIssueRenderContext}>
@@ -3914,15 +3990,15 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
             z-30: must beat every sticky affordance pinned at the timeline's
             top-0 (comment headers z-10, resolve collapse bars z-20) — at equal
             z the later-in-DOM sticky bar paints over the find bar and orphans
-            its close button (MUL-4414). On desktop it also steps inside the
-            thread rail's right-edge strip, so an open find bar can't cover
-            the topmost ticks. */}
+            its close button (MUL-4414). When the right-edge thread rail is
+            visible, step inside its strip so an open find bar never covers the
+            topmost ticks. */}
         <AnimatePresence initial={false}>
           {find.open && (
             <FindBar
               key="find-bar"
               find={find}
-              className={cn("absolute top-14 z-30", isMobile ? "right-4" : "right-10")}
+              className={cn("absolute top-14 z-30", isMobile || isNarrowDesktopPane ? "right-4" : "right-10")}
             />
           )}
         </AnimatePresence>
@@ -4037,6 +4113,17 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 <IssueSnoozeBar issue={issue} />
               </div>
             )}
+            {showDesktopOutline && isNarrowDesktopPane && (
+              <ThreadOutlineButton
+                threads={minimapThreads}
+                description={minimapDescription}
+                subIssues={minimapSubIssues}
+                scrollContainerEl={scrollContainerEl}
+                onJump={handleMinimapJump}
+                onJumpToBottom={jumpToLatest.jump}
+                tailPending={timelineTailPending}
+              />
+            )}
             {!guest ? (
               <IssueDetailActionsDropdown
                 issue={issue}
@@ -4069,6 +4156,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 label={t(($) => $.detail.sidebar_tooltip)}
                 shortcut={<ActionShortcutKeycaps action="toggleRightSidebar" />}
                 tooltipSide="bottom"
+                aria-expanded={sidebarOpen}
                 variant={sidebarOpen ? "secondary" : "ghost"}
                 className={sidebarOpen ? "" : "text-muted-foreground"}
                 onClick={handleToggleSidebar}
@@ -4899,6 +4987,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
           )}
           <div
             ref={composerRef}
+            data-issue-composer=""
             data-sticky-composer={stickyComposer || undefined}
             data-comment-images={commentImageLayout}
             className={cn(
@@ -4918,19 +5007,22 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
               <ComposerDock className="bottom-full mb-3" jump={jumpToLatestButton} />
             )}
             {(desktopPage || !landingChromeHeld) && (
-              <CommentInput
-                key={id}
-                issueId={id}
-                onSubmit={submitComment}
-                optimistic
-                onOptimisticSend={() => {
-                  const latest = usePendingCommentsStore.getState().byIssue[id]?.at(-1);
-                  if (latest) scrollToTimelineBottom(latest.clientId);
-                }}
-                annotationComposer={descriptionAnnotations.composer}
-                onAccepted={handleOptimisticCommentAccepted}
-                onEditAnnotation={(annotationId) => descriptionAnnotations.editAnnotation(annotationId, true)}
-              />
+              <ReplyComposer reply={isPeek ? null : imageReply}>
+                <CommentInput
+                  key={id}
+                  issueId={id}
+                  onSubmit={submitComment}
+                  optimistic
+                  onOptimisticSend={() => {
+                    imageReply.dismiss.current?.();
+                    const latest = usePendingCommentsStore.getState().byIssue[id]?.at(-1);
+                    if (latest) scrollToTimelineBottom(latest.clientId);
+                  }}
+                  annotationComposer={descriptionAnnotations.composer}
+                  onAccepted={handleOptimisticCommentAccepted}
+                  onEditAnnotation={(annotationId) => descriptionAnnotations.editAnnotation(annotationId, true)}
+                />
+              </ReplyComposer>
             )}
           </div>
         </div>
@@ -4938,39 +5030,20 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
 
         {/* Thread quick-jump rail — rides the scroll container's right edge,
             next to the scrollbar, where the pointer already is while
-            scrolling (MUL-4522). right-3 is the inset that works in both
-            scrollbar modes: it clears a classic scrollbar's ~11px gutter,
-            and the rail's own 20px width lands it exactly on the content
-            column's px-8 padding when the gutter is 0 (overlay scrollbars),
-            so it covers neither the scrollbar nor body text. It also clears
-            the resize handle's 4px drag strip at the panel edge. Hover
-            opens the outline; clicking jumps to a section or comment. Hidden on mobile: no
-            hover, and the gutter is too tight. */}
-        {!isMobile && !isPeek && !landingChromeHeld && (
+            scrolling (MUL-4522). right-3 (12px) clears a classic scrollbar's
+            10px track on one side, and the 18px hit strip / peak wave stays
+            within 12–30px of the panel edge — leaving 10px resting and 4px
+            active clearance against the reading column's 34px symmetric visual
+            margin in both classic and overlay scrollbar modes. Below `@xl`
+            (576px) the rail hides and yields to `ThreadOutlineButton` in the
+            header so narrow split panes stay symmetrically compact. */}
+        {showDesktopOutline && !isNarrowDesktopPane && (
           <ThreadMinimap
             threads={minimapThreads}
-            description={{
-              targetId: descriptionSectionId,
-              title: issue.title,
-              onJump: () => {
-                jumpToLatest.cancel();
-                if (scrollContainerEl) scrollContainerEl.scrollTop = 0;
-              },
-            }}
-            subIssues={childIssues.length > 0 ? {
-              targetId: subIssuesSectionId,
-              done: doneChildCount,
-              total: childIssues.length,
-              onJump: () => {
-                jumpToLatest.cancel();
-                jumpToSubIssues();
-              },
-            } : undefined}
+            description={minimapDescription}
+            subIssues={minimapSubIssues}
             scrollContainerEl={scrollContainerEl}
-            onJump={(commentId) => {
-              jumpToLatest.cancel();
-              jumpToMinimapTarget(commentId);
-            }}
+            onJump={handleMinimapJump}
             onJumpToBottom={jumpToLatest.jump}
             tailPending={timelineTailPending}
             className="absolute bottom-0 right-3 top-12"
@@ -4986,34 +5059,44 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   // open into one sequence. The versions provider lets each comment's file
   // cards mark a re-uploaded file `v2`.
   const withPreview = (layout: ReactNode) => (
-    <PreviewSequenceProvider
-      items={previewSequence}
-      describeItem={describeDeliverable}
-      onOpenOverview={openOverviewFromViewer}
-      onOpened={deliverableLink.onViewerOpened}
-      onClosed={deliverableLink.onViewerClosed}
-    >
-      <AttachmentVersionsProvider files={deliverableFiles}>{layout}</AttachmentVersionsProvider>
-      {openDeliverable && (
-        <OpenDeliverableOnLoad
-          name={openDeliverable}
+    <ImageReplyContext value={isPeek ? null : {
+      ...imageReply,
+      issue: issue.identifier,
+      focus: () => composerFocusFor(id)?.(),
+    }}>
+      <PreviewSequenceProvider
+        items={previewSequence}
+        scope={issueId}
+        editableBlockId={DESCRIPTION_BLOCK_ID}
+        fullscreen={overview.open || !!openDeliverable}
+        dock={isPeek ? undefined : dock}
+        describeItem={describeDeliverable}
+        onOpenOverview={openOverviewFromViewer}
+        onOpened={deliverableLink.onViewerOpened}
+        onClosed={deliverableLink.onViewerClosed}
+      >
+        <AttachmentVersionsProvider files={deliverableFiles}>{layout}</AttachmentVersionsProvider>
+        {openDeliverable && (
+          <OpenDeliverableOnLoad
+            name={openDeliverable}
+            files={deliverableFiles}
+            read={deliverableLinkRead}
+            onOpenedInViewer={deliverableLink.onOpenedInViewer}
+            onDone={onDeliverableLinkDoneStable}
+          />
+        )}
+        <DeliverablesOverview
+          open={overview.open}
+          onClose={closeOverview}
+          returnKey={overview.returnKey}
+          identifier={issue.identifier}
           files={deliverableFiles}
-          read={deliverableLinkRead}
-          onOpenedInViewer={deliverableLink.onOpenedInViewer}
-          onDone={onDeliverableLinkDoneStable}
+          commentById={commentById}
+          onLocate={locateOrigin}
+          onCopyLink={copyDeliverableLink}
         />
-      )}
-      <DeliverablesOverview
-        open={overview.open}
-        onClose={closeOverview}
-        returnKey={overview.returnKey}
-        identifier={issue.identifier}
-        files={deliverableFiles}
-        commentById={commentById}
-        onLocate={locateOrigin}
-        onCopyLink={copyDeliverableLink}
-      />
-    </PreviewSequenceProvider>
+      </PreviewSequenceProvider>
+    </ImageReplyContext>
   );
 
   // The peek has no room for the properties sidebar: its core properties are
@@ -5024,7 +5107,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
 
   if (isMobile) {
     return withPreview(
-      <div className="flex flex-1 min-h-0">
+      <div ref={dock.hostRef} className="flex flex-1 min-h-0">
         {detailContent}
         <Sheet open={mobileSidebarOpen} onOpenChange={setMobileSidebarOpen}>
           <SheetContent
@@ -5041,31 +5124,56 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
   }
 
   return withPreview(
-    <ResizablePanelGroup orientation="horizontal" className="flex-1 min-h-0" defaultLayout={defaultLayout} onLayoutChanged={onLayoutChanged}>
-      <ResizablePanel id="content" minSize="50%">
-        {detailContent}
-      </ResizablePanel>
-      <ResizableHandle />
-      <ResizablePanel
-        id="sidebar"
-        {...rightSidebarPanelMotionProps}
-        data-right-sidebar-motion={desktopSidebarMotionEnabled ? "enabled" : undefined}
-        defaultSize={desktopSidebarOpen ? 320 : 0}
-        minSize={260}
-        maxSize={420}
-        collapsible
-        groupResizeBehavior="preserve-pixel-size"
-        panelRef={sidebarRef}
-        onResize={handleDesktopSidebarResize}
+    <div ref={dock.hostRef} className="group/preview relative flex min-h-0 min-w-0 flex-1">
+      {/* A preview borrows the existing column. Keep the properties scroller
+          mounted and its saved layout untouched, even when originally collapsed. */}
+      <ResizablePanelGroup
+        orientation="horizontal"
+        className={cn(
+          "flex-1 min-h-0",
+          previewing && [
+            "[&>[data-right-sidebar-panel]]:flex-[0_0_var(--preview-width)]!",
+            "[&>[data-right-sidebar-panel]]:transition-[flex-basis,flex-grow] [&>[data-right-sidebar-panel]]:duration-200 [&>[data-right-sidebar-panel]]:ease-ui-out",
+            "motion-reduce:[&>[data-right-sidebar-panel]]:transition-none group-data-[preview-resizing]/preview:[&>[data-right-sidebar-panel]]:transition-none",
+          ],
+        )}
+        style={previewing ? { "--preview-width": dock.collapsed ? "0px" : dock.width } as React.CSSProperties : undefined}
+        disabled={previewing}
+        defaultLayout={defaultLayout}
+        onLayoutChanged={previewing ? undefined : onLayoutChanged}
       >
-        {/* Sections inset their own bodies and rows, so the panel itself only
-            needs a narrow gutter. pt-2.5 centres the first 28px section
-            header on the 48px page header beside it. */}
-        <AnimatedRightSidebar open={desktopSidebarVisualOpen} motionEnabled={desktopSidebarMotionEnabled} contentClassName="px-2 pt-2.5 pb-4">
-          {sidebarContent}
-        </AnimatedRightSidebar>
-      </ResizablePanel>
-    </ResizablePanelGroup>,
+        {/* While docked the CSS split enforces its own content minimum. A
+            transiently narrow host must not clamp the saved sidebar width. */}
+        <ResizablePanel id="content" minSize={previewing ? 0 : "50%"}>
+          {detailContent}
+        </ResizablePanel>
+        <ResizableHandle className={previewing ? "invisible" : undefined} />
+        <ResizablePanel
+          id="sidebar"
+          {...rightSidebarPanelMotionProps}
+          data-right-sidebar-motion={desktopSidebarMotionEnabled ? "enabled" : undefined}
+          defaultSize={desktopSidebarOpen ? 320 : 0}
+          minSize={260}
+          maxSize={420}
+          collapsible
+          groupResizeBehavior="preserve-pixel-size"
+          panelRef={sidebarRef}
+          onResize={previewing ? undefined : handleDesktopSidebarResize}
+        >
+          {/* Sections inset their own bodies and rows, so the panel itself only
+              needs a narrow gutter. pt-2.5 centres the first 28px section
+              header on the 48px page header beside it. */}
+          <AnimatedRightSidebar
+            open={desktopSidebarVisualOpen}
+            motionEnabled={desktopSidebarMotionEnabled}
+            className={previewing ? "invisible" : undefined}
+            contentClassName="px-2 pt-2.5 pb-4"
+          >
+            {sidebarContent}
+          </AnimatedRightSidebar>
+        </ResizablePanel>
+      </ResizablePanelGroup>
+    </div>,
   );
 }
 

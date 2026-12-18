@@ -434,6 +434,10 @@ var (
 	// shelling out to a real CLI. Mirrors the detectAgentVersion hook above.
 	listModels = agent.ListModels
 
+	// probeRateLimits is an indirection over agent.ProbeRateLimits so tests
+	// can exercise periodic runtime quota probing without spawning CLIs.
+	probeRateLimits = agent.ProbeRateLimits
+
 	// lookPath is an indirection over exec.LookPath so registration tests can
 	// resolve custom runtime-profile commands without manipulating the
 	// process PATH. Mirrors the detectAgentVersion hook above.
@@ -634,6 +638,12 @@ type Daemon struct {
 	versionsMu    sync.RWMutex      // guards agentVersions
 	agentVersions map[string]string // provider -> detected CLI version (set during registration)
 
+	// rateLimitMu guards rateLimitLastPosted, shared between task-time rate-limit
+	// reporting and periodic daemon probing so a partial task snapshot cannot be
+	// masked by stale probe deduplication state.
+	rateLimitMu         sync.Mutex
+	rateLimitLastPosted map[string]agent.RateLimitSnapshot
+
 	// registerSerial holds one mutex per workspace (workspace_id ->
 	// *sync.Mutex), serializing the "send Register, record what it carried"
 	// critical section (workspaceRegisterLock). Entries are never deleted — a
@@ -800,8 +810,15 @@ type Daemon struct {
 	// the server-triggered handleUpdate and the autoUpdateLoop — and
 	// trySelfReload reads RestartBinary() from the latter to avoid racing the
 	// former into a second handoff.
-	restartMu     sync.Mutex
-	restartBinary string // non-empty after a successful update; path to the new binary
+	restartMu             sync.Mutex
+	bootID                string
+	restartPreflight      func(context.Context, string) error
+	previousRestart       *RestartHandoff
+	restartHandoff        *RestartHandoff               // guarded by restartMu
+	restartRegistration   *protocol.RestartRegistration // guarded by mu
+	fallbackCounts        map[string]int                // guarded by mu
+	waitingRestartRuntime string                        // guarded by queuedUpdateMu
+	restartBinary         string                        // non-empty after a committed handoff
 	// brewTargetOnce caches the brew half of restartTargetBinary. The install
 	// method and brew prefix cannot change for the lifetime of the process, and
 	// trySelfReload now calls restartTargetBinary every check tick — without
@@ -2398,6 +2415,7 @@ func (d *Daemon) run(ctx context.Context, healthLn net.Listener) error {
 	taskWakeups := make(chan taskWakeup, 256)
 	go d.taskWakeupLoop(ctx, taskWakeups)
 	go d.heartbeatLoop(ctx)
+	go d.rateLimitProbeLoop(ctx)
 	go d.trash.Start(ctx)
 	go d.gcLoop(ctx)
 	go d.autoUpdateLoop(ctx)
@@ -2410,6 +2428,9 @@ func (d *Daemon) run(ctx context.Context, healthLn net.Listener) error {
 	// readiness wait blocks on, so success is reported only after startup
 	// actually completed, not merely because the health port came up.
 	d.ready.Store(true)
+	if d.previousRestart != nil {
+		go d.confirmRestart(ctx)
+	}
 	d.logger.Debug("background loops launched (workspace-sync, terminal-report-replay, task-wakeup, heartbeat, gc, auto-update, token-renewal); health now reporting ready")
 	err = d.pollLoop(ctx, taskWakeups)
 	d.logger.Debug("daemon main loop returning", "error", err)
@@ -3235,7 +3256,9 @@ func (d *Daemon) registerRuntimesForWorkspaceBatchLocked(ctx context.Context, wo
 	// the effective profile set is already current (MUL-3332). An empty string
 	// means the fetch failed and the caller must keep whatever signature was
 	// previously cached on the workspaceState.
-	profileSig := d.appendProfileRuntimes(ctx, workspaceID, &runtimes, &failedProfiles)
+	registration := protocol.RestartRegistration{Incomplete: true}
+	defer func() { d.recordRestartRegistration(workspaceID, registration) }()
+	profileSig := d.appendProfileRuntimes(ctx, workspaceID, &runtimes, &failedProfiles, &registration)
 
 	if len(runtimes) == 0 && len(failedProfiles) == 0 {
 		// profileSig is still meaningful even when nothing resolves: the
@@ -3266,6 +3289,8 @@ func (d *Daemon) registerRuntimesForWorkspaceBatchLocked(ctx context.Context, wo
 		return nil, "", fmt.Errorf("register runtimes: empty response")
 	}
 	d.logger.Debug("register response", "workspace_id", workspaceID, "runtimes", len(resp.Runtimes), "repos", len(resp.Repos), "repos_version", resp.ReposVersion)
+	registration.Registered = len(resp.Runtimes)
+	registration.Incomplete = profileSig == "" || len(resp.Runtimes) < len(runtimes)
 	d.recordBuiltinVersionsSent(workspaceID, runtimes)
 	return resp, profileSig, nil
 }
@@ -3341,7 +3366,7 @@ func (d *Daemon) registerBuiltinRuntimesForWorkspaceLocked(ctx context.Context, 
 // that as "unknown, do not overwrite a previously-stored signature" (otherwise
 // a transient 5xx would silently flip the daemon into thinking the workspace
 // has zero profiles).
-func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, runtimes *[]map[string]string, failedProfiles *[]map[string]string) string {
+func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, runtimes *[]map[string]string, failedProfiles *[]map[string]string, registration *protocol.RestartRegistration) string {
 	resp, err := d.client.GetRuntimeProfiles(ctx, workspaceID, d.cfg.DaemonID)
 	if err != nil {
 		// Best-effort: never fail registration because profiles couldn't be
@@ -3359,6 +3384,7 @@ func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, 
 	for _, profile := range resp.RuntimeProfiles {
 		runtimeType := agent.ProfileRuntimeType(profile.RuntimeType, profile.ProtocolFamily)
 		if profile.CommandName == "" || profile.ProtocolFamily == "" {
+			registration.Failed = append(registration.Failed, profile.DisplayName)
 			d.logger.Warn("skip custom runtime profile: missing command_name or protocol_family",
 				"workspace_id", workspaceID, "profile_id", profile.ID, "display_name", profile.DisplayName)
 			continue
@@ -3368,6 +3394,7 @@ func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, 
 			d.logger.Warn("skip custom runtime profile: unsupported runtime_type",
 				"workspace_id", workspaceID, "profile_id", profile.ID,
 				"display_name", profile.DisplayName, "protocol_family", profile.ProtocolFamily)
+			registration.Failed = append(registration.Failed, profile.DisplayName)
 			*failedProfiles = append(*failedProfiles, map[string]string{
 				"profile_id":   profile.ID,
 				"command_name": profile.CommandName,
@@ -3419,6 +3446,7 @@ func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, 
 						failureReason += "; "
 					}
 					failureReason += "command not found on PATH or provider discovery: " + profile.CommandName
+					registration.Failed = append(registration.Failed, profile.DisplayName)
 					*failedProfiles = append(*failedProfiles, map[string]string{
 						"profile_id":   profile.ID,
 						"command_name": profile.CommandName,
@@ -3429,6 +3457,9 @@ func (d *Daemon) appendProfileRuntimes(ctx context.Context, workspaceID string, 
 			} else {
 				resolved = r
 			}
+		}
+		if failureReason != "" {
+			registration.Fallback = append(registration.Fallback, profile.DisplayName)
 		}
 		// Best-effort version detection; an empty version is acceptable. The
 		// probe carries the profile's fixed_args so a wrapper reports the
@@ -4587,6 +4618,44 @@ func (d *Daemon) ensureRepoReady(ctx context.Context, workspaceID, repoURL strin
 // not push the token out of the renewal window.
 const DefaultTokenRenewalInterval = 3 * 24 * time.Hour
 
+// listStartupWorkspaces retries transient workspace reads inside the same
+// startup request budget. Registration still runs only once after the read.
+func (d *Daemon) listStartupWorkspaces(ctx context.Context) ([]WorkspaceInfo, error) {
+	const maxRetries = 3
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		workspaces, err := d.client.ListWorkspaces(ctx)
+		if err == nil || attempt == maxRetries || ctx.Err() != nil || !isStartupWorkspaceRetryable(err) {
+			return workspaces, startupWorkspaceError(ctx, err, lastErr)
+		}
+		lastErr = err
+		d.logger.Debug("retrying startup workspace list", "attempt", attempt+2)
+		if err := retrySleep(ctx, time.Second<<attempt); err != nil {
+			return nil, startupWorkspaceError(ctx, err, lastErr)
+		}
+	}
+}
+
+// startupWorkspaceError keeps the previous attempt's failure when the startup
+// budget runs out mid-retry, so a diagnosable cause such as a TLS handshake
+// timeout is not replaced by a bare deadline. Shutdown stays a cancellation.
+func startupWorkspaceError(ctx context.Context, err, lastErr error) error {
+	if err != nil && lastErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return lastErr
+	}
+	return err
+}
+
+func isStartupWorkspaceRetryable(err error) bool {
+	var response *requestError
+	if errors.As(err, &response) {
+		return response.StatusCode >= 500 ||
+			(response.Path == "/api/daemon/workspaces" && response.StatusCode == http.StatusForbidden && response.Body == "")
+	}
+	var transportError *url.Error
+	return errors.As(err, &transportError)
+}
+
 // preflightAuth runs the two auth-sensitive startup steps in their
 // required order: a synchronous PAT renewal first, then the initial
 // workspace sync. The order matters — running tryRenewToken before any
@@ -4606,7 +4675,7 @@ const DefaultTokenRenewalInterval = 3 * 24 * time.Hour
 // register runtimes once one appears.
 func (d *Daemon) preflightAuth(ctx context.Context) error {
 	d.tryRenewToken(ctx)
-	err := d.syncWorkspacesFromAPI(ctx, false)
+	err := d.syncWorkspaces(ctx, false, d.listStartupWorkspaces)
 	if d.startupMayProceedWithoutRuntimes(err) {
 		d.logger.Warn("starting with no runtimes registered: an automatic DSH runtime profile install is still running; " +
 			"the runtime registers when it finishes")
@@ -4825,13 +4894,17 @@ func workspaceSyncBackoff(base time.Duration, consecutiveFailures int) time.Dura
 // not lost. Normal timers and workspace-change hints pass false and make no
 // runtime-profile requests. Workspaces the user has left are cleaned up.
 func (d *Daemon) syncWorkspacesFromAPI(ctx context.Context, reconcile bool) error {
+	return d.syncWorkspaces(ctx, reconcile, d.client.ListWorkspaces)
+}
+
+func (d *Daemon) syncWorkspaces(ctx context.Context, reconcile bool, listWorkspaces func(context.Context) ([]WorkspaceInfo, error)) error {
 	d.reloading.Lock()
 	defer d.reloading.Unlock()
 
 	apiCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	workspaces, err := d.client.ListWorkspaces(apiCtx)
+	workspaces, err := listWorkspaces(apiCtx)
 	if err != nil {
 		return fmt.Errorf("list workspaces: %w", err)
 	}
@@ -5230,14 +5303,18 @@ func (d *Daemon) handleHeartbeatActions(ctx context.Context, runtimeID string, r
 	if resp == nil {
 		return
 	}
-	if resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil || resp.PendingLocalSkillImport != nil {
+	if resp.PendingRestart != nil || resp.PendingUpdate != nil || resp.PendingModelList != nil || resp.PendingLocalSkills != nil || resp.PendingLocalSkillImport != nil {
 		d.logger.Debug("heartbeat: pending actions",
 			"runtime_id", runtimeID,
+			"restart", resp.PendingRestart != nil,
 			"update", resp.PendingUpdate != nil,
 			"model_list", resp.PendingModelList != nil,
 			"local_skills", resp.PendingLocalSkills != nil,
 			"local_skill_import", resp.PendingLocalSkillImport != nil,
 		)
+	}
+	if resp.PendingRestart != nil {
+		go d.handleRestart(runtimeID, *resp.PendingRestart)
 	}
 	if resp.PendingUpdate != nil {
 		go d.handleUpdate(ctx, runtimeID, resp.PendingUpdate)
@@ -5979,7 +6056,21 @@ func (d *Daemon) triggerRestart() bool {
 		return false
 	}
 
+	return d.scheduleRestartLocked(newBin, nil)
+}
+
+func (d *Daemon) scheduleRestart(target string, handoff *RestartHandoff) bool {
+	d.restartMu.Lock()
+	defer d.restartMu.Unlock()
+	if d.restartBinary != "" {
+		return false
+	}
+	return d.scheduleRestartLocked(target, handoff)
+}
+
+func (d *Daemon) scheduleRestartLocked(newBin string, handoff *RestartHandoff) bool {
 	d.logger.Info("scheduling daemon restart", "new_binary", newBin)
+	d.restartHandoff = handoff
 	d.restartBinary = newBin
 
 	// Cancel the main context to trigger graceful shutdown.
@@ -7600,6 +7691,31 @@ func providerNeedsInlineSystemPrompt(provider string) bool {
 	}
 }
 
+// windowsFirstTurnArgvBudget bounds a turn that carries the server's
+// first-turn issue record on Windows. Several runtimes take the turn as one
+// command-line argument (openclaw with the runtime brief prepended), and
+// CreateProcess refuses a whole command line past 32,767 characters; the rest
+// of the budget is left for the executable path and the other arguments.
+const windowsFirstTurnArgvBudget = 24 << 10
+
+// firstTurnIssueFitsCommandLine reports whether a turn carrying the first-turn
+// issue record stays within windowsFirstTurnArgvBudget once quoted for the
+// Windows command line, which escapes every double quote and can double the
+// backslashes before one. Other platforms allow far longer arguments. Runtimes
+// that read the turn from stdin are measured the same way: a dropped record
+// only costs the agent the reads it made before the record existed.
+func firstTurnIssueFitsCommandLine(goos, provider, runtimeBrief, prompt string) bool {
+	if goos != "windows" {
+		return true
+	}
+	quoted := func(s string) int { return len(s) + strings.Count(s, `"`) + strings.Count(s, `\`) }
+	size := quoted(prompt)
+	if providerNeedsInlineSystemPrompt(provider) {
+		size += quoted(runtimeBrief)
+	}
+	return size <= windowsFirstTurnArgvBudget
+}
+
 // gateResumeToReachableSession clears the task's prior session unless this run
 // can actually reach the store the session lives in, and reports whether that
 // held. Most CLI backends key their session stores to the cwd (Claude Code
@@ -8292,6 +8408,9 @@ func (d *Daemon) ensureTaskSkillBundles(ctx context.Context, task *Task) error {
 		if !ok {
 			return fmt.Errorf("skill bundle missing after resolve: skill_id=%s source=%s hash=%s", ref.ID, ref.Source, ref.Hash)
 		}
+		// The cached bundle is shared across tasks; whether it is mounted
+		// ephemerally is a fact of this claim's ref only.
+		bundle.Ephemeral = ref.Ephemeral
 		skills = append(skills, bundle)
 	}
 	task.Agent.Skills = skills
@@ -9237,6 +9356,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// local_directory still fails closed.
 	var agentMcpConfig json.RawMessage
 	var effectiveMcpConfig json.RawMessage
+	var claudeMcpOverlayOnly bool
 	var cursorMcpAuthSource string
 	var cursorMcpAuthStore string
 	var cursorUserDataDir string
@@ -9315,7 +9435,13 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			taskLog.Info("mcp_config: left out the Connected Apps servers; the runtime cannot load them", "provider", provider)
 		}
 		effectiveMcpConfig = agentMcpConfig
-		if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, resolvedVersion, agentMcpConfig, sanitizeAgentEnv(task.Agent.CustomEnv)); mergeErr != nil {
+		if provider == "claude" && task.Agent.AppsOverlayMerged &&
+			inheritsRuntimeMcpConfig(task.Agent.McpConfigWithoutApps) && len(remoteMCPConfig) == 0 {
+			// Let Claude load its own servers and account connectors alongside
+			// Apps. Workspace bindings are already in the pre-Apps config, and
+			// remote servers and plugin hooks still require the managed path.
+			claudeMcpOverlayOnly = true
+		} else if merged, mergeErr := mergeRuntimeAndAgentMcpConfig(provider, resolvedVersion, agentMcpConfig, sanitizeAgentEnv(task.Agent.CustomEnv)); mergeErr != nil {
 			taskLog.Warn("mcp_config: runtime merge failed; using agent configuration only",
 				"provider", provider,
 				"error", mergeErr,
@@ -9977,8 +10103,17 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// is the one thing it cannot work out from its own context — tell it.
 	// Worktree mode is excluded: there the tree is this task's private checkout.
 	var promptOptions []PromptOption
-	if localAssignment != nil && !localAssignment.UsesWorktree() && localDirectoryLockExempt(task) {
-		promptOptions = append(promptOptions, WithSharedLocalDirectory())
+	if localAssignment == nil && env.WorkDir == filepath.Join(env.RootDir, "workdir") && task.PriorWorkDir == "" {
+		if draft := stageQuickCreateRequest(env.WorkDir, task); draft != "" {
+			defer os.Remove(filepath.Join(env.WorkDir, draft))
+			promptOptions = append(promptOptions, func(o *promptOpts) { o.requestDraft = draft })
+		}
+	}
+	if localAssignment != nil && !localAssignment.UsesWorktree() {
+		promptOptions = append(promptOptions, WithInPlaceLocalDirectory())
+		if localDirectoryLockExempt(task) {
+			promptOptions = append(promptOptions, WithSharedLocalDirectory())
+		}
 	}
 	// Worktree mode hands this turn a tree that is mid-merge when the user's
 	// edits since the previous turn collided with the branch's own work. The
@@ -10000,6 +10135,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		}
 	}
 	prompt, skillInvocation := buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
+	if len(task.FirstTurnIssue) > 0 && !firstTurnIssueFitsCommandLine(runtime.GOOS, provider, runtimeBrief, prompt) {
+		// Too long for this runtime's command line: open with the reads instead.
+		taskLog.Info("first-turn issue record dropped: turn too long for the command line", "bytes", len(prompt))
+		task.FirstTurnIssue = nil
+		prompt, skillInvocation = buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
+	}
 
 	// Pass task-scoped auth credentials and context so the spawned agent CLI
 	// can call the Multica API and the local daemon (e.g. `multica repo checkout`).
@@ -10345,6 +10486,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		ExtraArgs:              extraArgs,
 		CustomArgs:             customArgs,
 		McpConfig:              mcpConfig,
+		ClaudeMcpOverlayOnly:   claudeMcpOverlayOnly,
 		ThinkingLevel:          thinkingLevel,
 		ServiceTier:            serviceTier,
 		OpenclawMode:           openclawMode,
@@ -10512,7 +10654,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	defer stopUsageFlush()
 	// MUL-9427: forward the account's rate-limit state the CLI reports, so the
 	// runtime pages show how much of the plan's windows is left.
-	observeRateLimits, stopRateLimitFlush := d.startRateLimitFlush(ctx, task.ID, taskLog)
+	observeRateLimits, stopRateLimitFlush := d.startRateLimitFlush(ctx, task.ID, task.RuntimeID, taskLog)
 	execOpts.OnRateLimits = observeRateLimits
 	defer stopRateLimitFlush()
 	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
@@ -12364,6 +12506,7 @@ func convertSkillsForEnv(skills []SkillData) []execenv.SkillContextForEnv {
 			Name:        s.Name,
 			Description: s.Description,
 			Content:     s.Content,
+			Ephemeral:   s.Ephemeral,
 		}
 		// Legacy full-skill responses omit Source and give only workspace
 		// skills an ID, matching the server's bundle source classification.
